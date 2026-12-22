@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>تسجيل الاجتماع</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f2a4a;color:#fff;font-family:"Segoe UI",Tahoma,sans-serif;text-align:center}
+  main{padding:24px;max-width:360px}
+  #conn{font-size:14px;padding:6px 14px;border-radius:999px;display:inline-block;background:#b45309}
+  #conn.ok{background:#059669}
+  #time{font-size:56px;font-variant-numeric:tabular-nums;direction:ltr;margin:14px 0 4px}
+  #msg{min-height:44px;line-height:1.5}
+  button,a{font:inherit;font-size:18px;padding:14px 28px;border:0;border-radius:10px;background:#0d9488;color:#fff;cursor:pointer;display:inline-block;margin:6px;text-decoration:none}
+  button.rec{background:#dc2626}
+  button.alt{background:#475569}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <span id="conn">في انتظار الاتصال بالبورتال...</span>
+  <div id="time">00:00</div>
+  <div id="meter" style="height:10px;background:#1e3a5f;border-radius:6px;overflow:hidden;margin:6px 0 12px"><div id="lvl" style="height:100%;width:0;background:#22c55e"></div></div>
+  <select id="dev" style="width:100%;padding:8px;border-radius:8px;margin-bottom:10px;font:inherit" hidden></select>
+  <p id="msg">اضغط للبدء، واسمح باستخدام المايك.</p>
+  <button id="btn">ابدأ التسجيل</button><br>
+  <button id="retry" class="alt" hidden>إعادة الإرسال للبورتال</button><br>
+  <a id="save" class="alt" hidden>تنزيل الملف</a>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const MAX_BYTES = 13 * 1024 * 1024;
+  // Only accept the portal when it is served by Google (Apps Script)
+  const trusted = o => /^https:\/\/([a-z0-9-]+\.)*(googleusercontent\.com|google\.com)$/i.test(o);
+
+  let peer = null, peerOrigin = '', received = false;
+  let rec, stream, timer, chunks = [], size = 0, last = null;
+
+  function setConn(ok) {
+    $('conn').textContent = ok ? 'متصل بالبورتال ✓' : 'غير متصل بالبورتال';
+    $('conn').className = ok ? 'ok' : '';
+  }
+
+  window.addEventListener('message', e => {
+    if (!trusted(e.origin)) return;
+    const d = e.data || {};
+    if (d.kind === 'ez-init') {
+      peer = e.source; peerOrigin = e.origin; setConn(true);
+      peer.postMessage({ kind: 'ez-hello' }, peerOrigin);
+    } else if (d.kind === 'ez-received' && e.source === peer) {
+      received = true;
+      $('msg').textContent = 'تم الإرسال للبورتال ✓ يمكنك غلق النافذة.';
+      $('retry').hidden = true;
+      setTimeout(() => window.close(), 1500);
+    }
+  });
+
+  $('btn').onclick = async () => {
+    if (rec && rec.state === 'recording') return rec.stop();
+    try {
+      const id = $('dev').value;
+      stream = await navigator.mediaDevices.getUserMedia({ audio: id ? { deviceId: { exact: id } } : true });
+      await loadDevices();
+      startMeter();
+    } catch (e) {
+      $('msg').textContent = 'المايك غير متاح (' + e.name + '). اسمح به من علامة القفل جنب العنوان ثم حاول تاني.';
+      return;
+    }
+    chunks = []; size = 0; received = false;
+    $('save').hidden = true; $('retry').hidden = true;
+    const prefer = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t));
+    rec = new MediaRecorder(stream, prefer ? { mimeType: prefer, audioBitsPerSecond: 32000 } : { audioBitsPerSecond: 32000 });
+    rec.ondataavailable = e => {
+      if (!e.data || !e.data.size) return;
+      chunks.push(e.data); size += e.data.size;
+      if (size > MAX_BYTES - 300000 && rec.state === 'recording') rec.stop();
+    };
+    rec.onstop = finish;
+    rec.start(1000);
+    const t0 = Date.now();
+    timer = setInterval(() => {
+      const s = Math.floor((Date.now() - t0) / 1000);
+      $('time').textContent = String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+    }, 500);
+    $('btn').textContent = 'إيقاف وإرسال';
+    $('btn').className = 'rec';
+    $('msg').textContent = 'جاري التسجيل... سيب النافذة دي مفتوحة.';
+  };
+
+  let actx, raf, peak = 0;
+  async function loadDevices() {
+    const list = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+    const cur = stream.getAudioTracks()[0].getSettings().deviceId;
+    $('dev').innerHTML = list.map(d => '<option value="' + d.deviceId + '"' + (d.deviceId === cur ? ' selected' : '') + '>' + (d.label || 'ميكروفون') + '</option>').join('');
+    $('dev').hidden = list.length < 2;
+  }
+  function startMeter() {
+    peak = 0;
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    const an = actx.createAnalyser(); an.fftSize = 512;
+    actx.createMediaStreamSource(stream).connect(an);
+    const data = new Uint8Array(an.fftSize);
+    (function tick() {
+      an.getByteTimeDomainData(data);
+      let m = 0; for (const v of data) m = Math.max(m, Math.abs(v - 128) / 128);
+      peak = Math.max(peak, m);
+      $('lvl').style.width = Math.min(100, m * 300) + '%';
+      raf = requestAnimationFrame(tick);
+    })();
+  }
+
+  async function finish() {
+    cancelAnimationFrame(raf); if (actx) actx.close(); $('lvl').style.width = '0';
+    clearInterval(timer);
+    stream.getTracks().forEach(t => t.stop());
+    $('btn').textContent = 'تسجيل جديد';
+    $('btn').className = '';
+    const type = (rec.mimeType || 'audio/webm').split(';')[0];
+    const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm';
+    const blob = new Blob(chunks, { type });
+    if (!blob.size) { $('msg').textContent = 'التسجيل فاضي، حاول تاني.'; return; }
+    last = { blob, name: 'recording-' + Date.now() + '.' + ext, type };
+    $('save').href = URL.createObjectURL(blob);
+    $('save').download = last.name;
+    $('save').hidden = false;
+    if (peak < 0.02) {
+      $('msg').textContent = 'المايك لم يلتقط أي صوت! اختار الميكروفون الصحيح من القائمة، وتأكد إنه مش مكتوم، ثم سجّل تاني. (لو متأكد، دوس إرسال على أي حال).';
+      $('retry').textContent = 'إرسال على أي حال';
+      $('retry').hidden = false;
+      $('dev').hidden = false;
+      return;
+    }
+    await send();
+  }
+
+  async function send() {
+    if (!last) return;
+    if (!peer) {
+      $('msg').textContent = 'النافذة غير متصلة بالبورتال. افتحها من زرار Start Recording داخل البورتال، أو نزّل الملف وارفعه من Upload Audio File.';
+      return;
+    }
+    received = false;
+    $('retry').hidden = true;
+    const buffer = await last.blob.arrayBuffer();
+    for (let i = 1; i <= 3 && !received; i++) {
+      $('msg').textContent = 'جاري الإرسال للبورتال... (محاولة ' + i + ')';
+      try { peer.postMessage({ kind: 'ez-audio', buffer, name: last.name, type: last.type }, peerOrigin); } catch (e) {}
+      for (let w = 0; w < 12 && !received; w++) await new Promise(r => setTimeout(r, 500));
+    }
+    if (!received) {
+      $('msg').textContent = 'لم يصل تأكيد من البورتال. تأكد إن صفحة البورتال لسه مفتوحة، أو نزّل الملف وارفعه يدوياً.';
+      $('retry').hidden = false;
+    }
+  }
+  $('retry').onclick = send;
+</script>
+</body>
+</html>
