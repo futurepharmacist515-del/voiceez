@@ -31,8 +31,20 @@
 <script>
   const $ = id => document.getElementById(id);
   const MAX_BYTES = 13 * 1024 * 1024;
-  // Only accept the portal when it is served by Google (Apps Script)
-  const trusted = o => /^https:\/\/([a-z0-9-]+\.)*(googleusercontent\.com|google\.com)$/i.test(o);
+  // Accept HTTPS Apps Script origins only. Apps Script may use script.google.com
+  // or a dynamic *.googleusercontent.com origin depending on deployment.
+  const trusted = o => {
+    try {
+      const u = new URL(o);
+      return u.protocol === 'https:' &&
+        (u.hostname === 'google.com' ||
+         u.hostname.endsWith('.google.com') ||
+         u.hostname === 'googleusercontent.com' ||
+         u.hostname.endsWith('.googleusercontent.com'));
+    } catch (_) {
+      return false;
+    }
+  };
 
   let peer = null, peerOrigin = '', received = false;
   let rec, stream, timer, chunks = [], size = 0, last = null;
@@ -43,14 +55,26 @@
   }
 
   window.addEventListener('message', e => {
-    if (!trusted(e.origin)) return;
+    if (!trusted(e.origin) || !e.source) return;
     const d = e.data || {};
+
     if (d.kind === 'ez-init') {
-      peer = e.source; peerOrigin = e.origin; setConn(true);
-      peer.postMessage({ kind: 'ez-hello' }, peerOrigin);
-    } else if (d.kind === 'ez-received' && e.source === peer) {
+      // Remember the exact portal window and origin that initiated this session.
+      peer = e.source;
+      peerOrigin = e.origin;
+      setConn(true);
+      try {
+        peer.postMessage({ kind: 'ez-hello', version: 2 }, peerOrigin);
+      } catch (err) {
+        setConn(false);
+        $('msg').textContent = 'تعذر إنشاء اتصال بالبورتال. افتح نافذة التسجيل من داخل البورتال مرة أخرى.';
+      }
+      return;
+    }
+
+    if (d.kind === 'ez-received' && e.source === peer && e.origin === peerOrigin) {
       received = true;
-      $('msg').textContent = 'تم الإرسال للبورتال ✓ يمكنك غلق النافذة.';
+      $('msg').textContent = 'تم استلام التسجيل داخل البورتال ✓ يمكنك غلق النافذة.';
       $('retry').hidden = true;
       setTimeout(() => window.close(), 1500);
     }
@@ -136,20 +160,55 @@
 
   async function send() {
     if (!last) return;
-    if (!peer) {
-      $('msg').textContent = 'النافذة غير متصلة بالبورتال. افتحها من زرار Start Recording داخل البورتال، أو نزّل الملف وارفعه من Upload Audio File.';
+    if (!peer || !peerOrigin) {
+      $('msg').textContent = 'النافذة غير متصلة بالبورتال. افتحها من زر Start Recording داخل البورتال، ثم أعد الإرسال.';
+      $('retry').hidden = false;
       return;
     }
+
     received = false;
     $('retry').hidden = true;
-    const buffer = await last.blob.arrayBuffer();
-    for (let i = 1; i <= 3 && !received; i++) {
-      $('msg').textContent = 'جاري الإرسال للبورتال... (محاولة ' + i + ')';
-      try { peer.postMessage({ kind: 'ez-audio', buffer, name: last.name, type: last.type }, peerOrigin); } catch (e) {}
-      for (let w = 0; w < 12 && !received; w++) await new Promise(r => setTimeout(r, 500));
-    }
-    if (!received) {
-      $('msg').textContent = 'لم يصل تأكيد من البورتال. تأكد إن صفحة البورتال لسه مفتوحة، أو نزّل الملف وارفعه يدوياً.';
+
+    try {
+      // Keep the original ArrayBuffer intact for retries (do not transfer/detach it).
+      const buffer = await last.blob.arrayBuffer();
+      if (!buffer || !buffer.byteLength) {
+        $('msg').textContent = 'ملف التسجيل فارغ. سجّل مرة أخرى.';
+        $('retry').hidden = false;
+        return;
+      }
+      if (buffer.byteLength > MAX_BYTES) {
+        $('msg').textContent = 'حجم التسجيل أكبر من 13 MB. قسّم التسجيل إلى مقاطع أقصر.';
+        $('retry').hidden = false;
+        return;
+      }
+
+      for (let i = 1; i <= 3 && !received; i++) {
+        $('msg').textContent = 'جاري الإرسال للبورتال... (محاولة ' + i + ')';
+        try {
+          peer.postMessage({
+            kind: 'ez-audio',
+            buffer: buffer,
+            name: last.name,
+            type: last.type,
+            messageId: last.name
+          }, peerOrigin);
+        } catch (err) {
+          $('msg').textContent = 'فشل إرسال التسجيل: ' + (err.message || err);
+          break;
+        }
+
+        for (let w = 0; w < 20 && !received; w++) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+      }
+
+      if (!received) {
+        $('msg').textContent = 'لم يصل تأكيد من البورتال. اترك البورتال مفتوحاً واضغط «إعادة الإرسال»، أو نزّل الملف وارفعه يدوياً.';
+        $('retry').hidden = false;
+      }
+    } catch (err) {
+      $('msg').textContent = 'حدث خطأ أثناء تجهيز الصوت للإرسال: ' + (err.message || err);
       $('retry').hidden = false;
     }
   }
